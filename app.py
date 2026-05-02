@@ -19,6 +19,101 @@ app.config["MAX_CONTENT_LENGTH"] = 40 * 1024 * 1024
 PROCESS_MAX_SIDE = 1920
 TARGET_BASE_SIZE = 1200
 
+
+# Robust detection knobs
+HIT_MIN_SCORE = 30.0
+HIT_DARKNESS_ZSCORE = 1.1
+
+
+BULLSEYE_MIN_RADIUS_RATIO = 0.03
+BULLSEYE_MAX_RADIUS_RATIO = 0.22
+
+
+def detect_bullseye_center(gray: np.ndarray, board_mask: Optional[np.ndarray] = None) -> Optional[Tuple[float, float, float]]:
+    """Detecta el centro negro principal de la diana y devuelve (cx, cy, radius)."""
+    h, w = gray.shape[:2]
+    work = cv2.GaussianBlur(gray, (7, 7), 0)
+
+    if board_mask is None:
+        board_mask = np.ones((h, w), dtype=np.uint8) * 255
+
+    blackhat = cv2.morphologyEx(work, cv2.MORPH_BLACKHAT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17)))
+    enhanced = cv2.addWeighted(work, 0.75, blackhat, 1.6, 0)
+    enhanced = cv2.bitwise_and(enhanced, enhanced, mask=board_mask)
+
+    min_r = max(10, int(min(h, w) * BULLSEYE_MIN_RADIUS_RATIO))
+    max_r = max(min_r + 4, int(min(h, w) * BULLSEYE_MAX_RADIUS_RATIO))
+
+    best = None
+    circles = cv2.HoughCircles(
+        enhanced,
+        cv2.HOUGH_GRADIENT,
+        dp=1.2,
+        minDist=max(18, min(h, w) // 6),
+        param1=120,
+        param2=18,
+        minRadius=min_r,
+        maxRadius=max_r,
+    )
+
+    if circles is not None:
+        for x, y, r in np.round(circles[0]).astype(int):
+            if x < 0 or y < 0 or x >= w or y >= h:
+                continue
+            if board_mask[y, x] == 0:
+                continue
+
+            core = np.zeros_like(gray, dtype=np.uint8)
+            ring = np.zeros_like(gray, dtype=np.uint8)
+            cv2.circle(core, (x, y), max(3, int(r * 0.65)), 255, -1)
+            cv2.circle(ring, (x, y), max(5, int(r * 1.7)), 255, -1)
+            ring = cv2.subtract(ring, core)
+            core = cv2.bitwise_and(core, board_mask)
+            ring = cv2.bitwise_and(ring, board_mask)
+            if cv2.countNonZero(core) < 20 or cv2.countNonZero(ring) < 20:
+                continue
+
+            core_dark = 255.0 - cv2.mean(gray, mask=core)[0]
+            ring_dark = 255.0 - cv2.mean(gray, mask=ring)[0]
+            contrast = core_dark - ring_dark
+            centered = 1.0 - (math.hypot(x - w / 2.0, y - h / 2.0) / max(1.0, 0.8 * min(w, h)))
+            score = (r * r) * (1.0 + 0.08 * core_dark) * (1.0 + 0.15 * max(0.0, contrast)) * (1.0 + max(0.0, centered))
+
+            if best is None or score > best[0]:
+                best = (score, float(x), float(y), float(r))
+
+    if best is not None:
+        return best[1], best[2], best[3]
+    return None
+
+
+def _multi_scale_dark_response(reference_gray: np.ndarray, aligned_gray: np.ndarray, board_mask: np.ndarray) -> np.ndarray:
+    """Combina varias respuestas para resaltar perforaciones oscuras nuevas."""
+    ref = reference_gray.astype(np.float32)
+    cur = aligned_gray.astype(np.float32)
+
+    # Normalización local para reducir cambios de iluminación global
+    clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
+    ref_eq = clahe.apply(reference_gray)
+    cur_eq = clahe.apply(aligned_gray)
+
+    raw_dark = cv2.subtract(ref, cur)
+    eq_dark = cv2.subtract(ref_eq.astype(np.float32), cur_eq.astype(np.float32))
+
+    # Laplaciano de Gaussiana multiescala (pequeños agujeros)
+    log_small = cv2.GaussianBlur(raw_dark, (0, 0), 1.0)
+    log_small = cv2.Laplacian(log_small, cv2.CV_32F, ksize=3)
+    log_small = np.maximum(log_small, 0)
+
+    log_large = cv2.GaussianBlur(raw_dark, (0, 0), 1.8)
+    log_large = cv2.Laplacian(log_large, cv2.CV_32F, ksize=3)
+    log_large = np.maximum(log_large, 0)
+
+    response = (0.55 * raw_dark) + (0.30 * eq_dark) + (0.45 * log_small) + (0.30 * log_large)
+    response = np.clip(response, 0, 255).astype(np.uint8)
+    response = cv2.GaussianBlur(response, (5, 5), 0)
+    return cv2.bitwise_and(response, response, mask=board_mask)
+
 MIN_HIT_DISTANCE_PX = 18
 MIN_HIT_AREA_PX = 24
 MIN_HIT_DARKNESS_DELTA = 4.0
@@ -341,6 +436,11 @@ def detect_alignment_markers(bgr: np.ndarray) -> Optional[np.ndarray]:
     """
     h, w = bgr.shape[:2]
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    board_mask = board_mask_from_markers(None, w, h)
+    bullseye = detect_bullseye_center(gray, board_mask=board_mask)
+
+    center_x = bullseye[0] if bullseye is not None else (w / 2.0)
+    center_y = bullseye[1] if bullseye is not None else (h / 2.0)
 
     roi_w = max(60, int(w * MARKER_SEARCH_RATIO))
     roi_h = max(60, int(h * MARKER_SEARCH_RATIO))
@@ -407,11 +507,11 @@ def detect_alignment_markers(bgr: np.ndarray) -> Optional[np.ndarray]:
 
     quadrants: Dict[str, List[Dict[str, float]]] = {"tl": [], "tr": [], "br": [], "bl": []}
     for c in selected:
-        if c["x"] <= w / 2 and c["y"] <= h / 2:
+        if c["x"] <= center_x and c["y"] <= center_y:
             quadrants["tl"].append(c)
-        elif c["x"] > w / 2 and c["y"] <= h / 2:
+        elif c["x"] > center_x and c["y"] <= center_y:
             quadrants["tr"].append(c)
-        elif c["x"] > w / 2 and c["y"] > h / 2:
+        elif c["x"] > center_x and c["y"] > center_y:
             quadrants["br"].append(c)
         else:
             quadrants["bl"].append(c)
@@ -485,19 +585,30 @@ def align_to_reference(
             reference_markers = detect_alignment_markers(reference_bgr)
 
         current_markers = detect_alignment_markers(current_bgr)
+        ref_center = detect_bullseye_center(ref_gray)
+        cur_center = detect_bullseye_center(cur_gray)
+
         if reference_markers is not None and current_markers is not None:
-            H = cv2.getPerspectiveTransform(
-                current_markers.astype(np.float32),
-                reference_markers.astype(np.float32),
-            )
-            aligned = cv2.warpPerspective(
-                cur_gray,
-                H,
-                (w, h),
-                flags=cv2.INTER_LINEAR,
-                borderMode=cv2.BORDER_REPLICATE,
-            )
-            return ref_gray, aligned, current_markers
+            src_pts = current_markers.astype(np.float32)
+            dst_pts = reference_markers.astype(np.float32)
+
+            if ref_center is not None and cur_center is not None:
+                src_pts = np.vstack([src_pts, np.array([[cur_center[0], cur_center[1]]], dtype=np.float32)])
+                dst_pts = np.vstack([dst_pts, np.array([[ref_center[0], ref_center[1]]], dtype=np.float32)])
+
+                H, _ = cv2.findHomography(src_pts, dst_pts, cv2.RANSAC, 3.5)
+            else:
+                H = cv2.getPerspectiveTransform(src_pts[:4], dst_pts[:4])
+
+            if H is not None:
+                aligned = cv2.warpPerspective(
+                    cur_gray,
+                    H,
+                    (w, h),
+                    flags=cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_REPLICATE,
+                )
+                return ref_gray, aligned, current_markers
     except cv2.error:
         pass
 
@@ -606,13 +717,7 @@ def detect_hits(
 
     dist_map = cv2.distanceTransform(board_mask, cv2.DIST_L2, 5)
 
-    ref_blur = cv2.GaussianBlur(reference_gray, (7, 7), 0)
-    cur_blur = cv2.GaussianBlur(aligned_gray, (7, 7), 0)
-
-    diff = cv2.subtract(ref_blur, cur_blur)
-    diff = cv2.medianBlur(diff, 3)
-    diff = cv2.GaussianBlur(diff, (5, 5), 0)
-    diff = cv2.bitwise_and(diff, diff, mask=board_mask)
+    diff = _multi_scale_dark_response(reference_gray, aligned_gray, board_mask)
 
     valid = diff[board_mask > 0]
     valid = valid[valid > 0]
@@ -625,27 +730,15 @@ def detect_hits(
     q90 = float(np.percentile(valid, 90))
     q97 = float(np.percentile(valid, 97))
 
-    thr_val = int(
-        max(
-            18.0,
-            min(
-                80.0,
-                max(
-                    mean_val + 2.25 * std_val,
-                    q90 * 0.85,
-                    q97 * 0.55,
-                ),
-            ),
-        )
-    )
+    thr_val = int(max(16.0, min(86.0, max(mean_val + (2.0 + HIT_DARKNESS_ZSCORE) * std_val, q90 * 0.86, q97 * 0.58))))
 
     _, th = cv2.threshold(diff, thr_val, 255, cv2.THRESH_BINARY)
     th = cv2.bitwise_and(th, th, mask=board_mask)
 
     kernel3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     kernel5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    th = cv2.morphologyEx(th, cv2.MORPH_OPEN, kernel3, iterations=2)
-    th = cv2.morphologyEx(th, cv2.MORPH_CLOSE, kernel5, iterations=1)
+    th = cv2.morphologyEx(th, cv2.MORPH_OPEN, kernel3, iterations=1)
+    th = cv2.morphologyEx(th, cv2.MORPH_CLOSE, kernel5, iterations=2)
 
     contours = find_contours(th)
     if not contours:
@@ -724,10 +817,10 @@ def detect_hits(
         if delta_inner < (delta_ring + 1.5):
             continue
 
-        if local_contrast < 4.0:
+        if local_contrast < 3.0:
             continue
 
-        dark_map = cv2.subtract(reference_gray, aligned_gray)
+        dark_map = diff
         dark_map = cv2.bitwise_and(dark_map, dark_map, mask=board_mask)
         roi_mean = cv2.mean(dark_map, mask=comp_mask)[0]
 
@@ -738,7 +831,11 @@ def detect_hits(
             * (1.0 + 0.15 * delta_inner)
             * (1.0 + 0.12 * local_contrast)
             * (1.0 + 0.02 * roi_mean)
+            * (1.0 + 0.20 * max(0.0, delta_inner - delta_ring))
         )
+
+        if score < HIT_MIN_SCORE:
+            continue
 
         candidates.append(
             {
